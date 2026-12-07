@@ -72,6 +72,78 @@ fn cut(x: &str, n: usize) -> String {
     x.chars().take(n).collect()
 }
 
+/// 允许用户把地址填成 `/v1` 或直接填 `/v1/chat/completions`。
+/// 设置页虽然提示填到 `/v1`，但不少 OpenAI 兼容服务的文档给的是完整接口地址，
+/// 这里把两种写法都兼容掉，避免请求落到 `/chat/completions/chat/completions`。
+fn chat_url(gateway: &str) -> String {
+    let base = gateway.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+/// 从 OpenAI 兼容接口的多种 content 形态里取出文本。
+/// 老接口是字符串；新一些的网关可能返回 [{"type":"text","text":"..."}]，
+/// 也兼容部分网关放在 output[].content[] 里的文本。
+fn text_value(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => {
+            let parts: Vec<String> = a.iter().filter_map(text_value).collect();
+            (!parts.is_empty()).then(|| parts.join(""))
+        }
+        Value::Object(o) => o
+            .get("text")
+            .or_else(|| o.get("content"))
+            .and_then(text_value),
+        _ => None,
+    }
+}
+
+fn response_text(v: &Value) -> Option<String> {
+    let candidates = [
+        v.get("output_text"),
+        v.get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("message"))
+            .and_then(|m| m.get("content")),
+        v.get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("text")),
+        v.get("output"),
+        v.get("message").and_then(|m| m.get("content")),
+    ];
+    candidates.into_iter().flatten().find_map(text_value)
+}
+
+fn provider_error(v: &Value) -> Option<String> {
+    if let Some(e) = v.get("error") {
+        if let Some(s) = e.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(s.to_string());
+        }
+        if let Some(o) = e.as_object() {
+            for k in ["message", "detail", "error", "code", "type"] {
+                if let Some(s) = o.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        if let Some(s) = text_value(e).filter(|s| !s.trim().is_empty()) {
+            return Some(s);
+        }
+    }
+    for k in ["detail", "message"] {
+        if let Some(s) = v.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
 fn clen(x: &str) -> usize {
     x.chars().count()
 }
@@ -903,17 +975,41 @@ impl Summarizer {
         self.chat_t(kind, system, user, 0.3, true)
     }
 
+    /// 将模型调用的请求/响应摘要写入数据目录，绝不写入 Authorization、提示词或完整响应。
+    /// 这条日志也覆盖设置页的“测试连接”，不再只有一个没有上下文的错误字符串。
+    fn note_llm(&self, kind: &str, model: &str, url: &str, attempt: usize, status: Option<u16>, event: &str, detail: &str) {
+        let line = json!({
+            "at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "kind": kind,
+            "model": model,
+            "url": url.split(|c| c == '?' || c == '#').next().unwrap_or(url),
+            "attempt": attempt,
+            "status": status,
+            "event": event,
+            "detail": cut(detail, 800),
+        });
+        let dir = self.root.join("logs");
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("llm.log")) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
     /// json＝false 时不解析，原文放在 {"text": …} 里回来
     fn chat_t(&self, kind: &str, system: &str, user: &str, temperature: f64, json: bool) -> Result<(Map<String, Value>, Value), String> {
         let (gateway, model) = self.settings();
         // 官方：地址是同步服务的代理，认证用账号令牌（模型由服务器定）；自己的网关：地址、模型、密钥都用设置里的
         let (url, auth) = if self.official() {
-            beayy_sync::official_llm(&beayy_core::data_root()).ok_or("用官方模型要先登录 Beayy 账号：设置 → AI → 模型")?
+            let (url, auth) = beayy_sync::official_llm(&beayy_core::data_root()).ok_or("用官方模型要先登录 Beayy 账号：设置 → AI → 模型")?;
+            (url, Some(auth))
         } else {
             if model.is_empty() {
                 return Err("还没设模型：到设置 → 连接 → 模型 里填".into());
             }
-            (format!("{}/chat/completions", gateway.trim_end_matches('/')), format!("Bearer {}", api_key()?))
+            // 本地 Ollama、LM Studio 等 OpenAI 兼容服务通常不需要密钥；有就带上，没有也允许请求发出去。
+            let auth = api_key().ok().filter(|k| !k.trim().is_empty()).map(|k| format!("Bearer {k}"));
+            (chat_url(&gateway), auth)
         };
         // AI 总结的语言（设置 → 通用）：给人看的那几种（10 分钟摘要、小时摘要、日周月总结）照设置写；项目名归并、打标签这些内部用的不管
         let system = format!("{system}{}", self.custom_note(kind));
@@ -933,53 +1029,106 @@ impl Summarizer {
             .build());
         let fence = Regex::new(r"^```(?:json)?\s*|\s*```$").unwrap();
         let mut err = String::new();
-        for _ in 0..3 {
-            // 网关偶发 5xx、模型偶发不出 JSON：重试
-            let r = agent
+        for attempt in 1..=3 {
+            // 网关偶发 5xx、模型偶发不出 JSON：重试；4xx 会把网关返回的具体原因直接展示出来。
+            let mut request = agent
                 .post(&url)
                 .header("Content-Type", "application/json")
-                .header("User-Agent", UA)
-                .header("Authorization", &auth)
-                .send_json(&body);
-            let r: Result<Value, String> = r.map_err(|e| e.to_string()).and_then(|mut resp| resp.body_mut().read_json::<Value>().map_err(|e| e.to_string()));
-            // 官方模型没开通、停用、额度用完：服务器给的是人话，直接报，不重试
-            if let Ok(v) = &r {
-                if v.get("choices").is_none() {
-                    if let Some(e) = v["error"].as_str() {
-                        return Err(e.to_string());
-                    }
-                }
+                .header("User-Agent", UA);
+            if let Some(auth) = auth.as_deref() {
+                request = request.header("Authorization", auth);
             }
-            match r {
-                Ok(v) => {
-                    // 没出 JSON 重试的那几次也花了 token，一样记
-                    let usage = v.get("usage").cloned().unwrap_or(json!({}));
-                    self.note_usage(kind, v["model"].as_str().unwrap_or(&model), &usage);
-                    let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
-                    let text = fence.replace_all(&text, "").to_string();
-                    if !json {
-                        if text.is_empty() {
-                            err = "模型什么都没返回".into();
+            let response = request.send_json(&body);
+            let (status, raw) = match response {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    match resp.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string() {
+                        Ok(raw) => (status, raw),
+                        Err(e) => {
+                            err = format!("HTTP {status}：读取响应失败：{e}");
+                            self.note_llm(kind, &model, &url, attempt, Some(status), "read_error", &err);
+                            if status < 500 && status != 429 {
+                                return Err(format!("模型调用失败：{err}"));
+                            }
                             continue;
                         }
-                        return Ok((Map::from_iter([("text".to_string(), Value::String(text))]), usage));
-                    }
-                    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
-                        err = format!("模型没返回 JSON：{}", cut(&text, 200));
-                        continue;
-                    };
-                    match serde_json::from_str::<Value>(&text[a..=b]) {
-                        Ok(Value::Object(j)) => return Ok((j, usage)),
-                        Ok(_) => err = "模型返回的不是对象".into(),
-                        Err(e) => err = e.to_string(),
                     }
                 }
-                Err(e) => err = e,
+                Err(e) => {
+                    err = format!("请求失败：{e}");
+                    self.note_llm(kind, &model, &url, attempt, None, "request_error", &err);
+                    continue;
+                }
+            };
+            let v: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    err = format!("HTTP {status} 返回不是 JSON：{e}；响应：{}", cut(raw.trim(), 300));
+                    self.note_llm(kind, &model, &url, attempt, Some(status), "invalid_json", &err);
+                    if status < 500 && status != 429 {
+                        return Err(format!("模型调用失败：{err}"));
+                    }
+                    continue;
+                }
+            };
+            if let Some(message) = provider_error(&v) {
+                err = if (200..300).contains(&status) {
+                    format!("网关返回错误：{message}")
+                } else {
+                    format!("HTTP {status}：{message}")
+                };
+                self.note_llm(kind, &model, &url, attempt, Some(status), "provider_error", &err);
+                if status < 500 && status != 429 {
+                    return Err(format!("模型调用失败：{err}"));
+                }
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                err = format!("HTTP {status}：响应里没有 error 字段；响应：{}", cut(raw.trim(), 300));
+                self.note_llm(kind, &model, &url, attempt, Some(status), "http_error", &err);
+                if status < 500 && status != 429 {
+                    return Err(format!("模型调用失败：{err}"));
+                }
+                continue;
+            }
+
+            // 没出 JSON 重试的那几次也花了 token，一样记；兼容字符串、content 数组和 output 文本。
+            let usage = v.get("usage").cloned().unwrap_or(json!({}));
+            self.note_usage(kind, v["model"].as_str().unwrap_or(&model), &usage);
+            let text = response_text(&v).unwrap_or_default().trim().to_string();
+            let text = fence.replace_all(&text, "").to_string();
+            if text.is_empty() {
+                let shape = cut(&serde_json::to_string(&v).unwrap_or_default(), 500);
+                err = format!("HTTP {status}：模型响应里没有可读取的文本；响应：{shape}");
+                self.note_llm(kind, &model, &url, attempt, Some(status), "empty_content", &err);
+                continue;
+            }
+            if !json {
+                self.note_llm(kind, &model, &url, attempt, Some(status), "ok", &format!("text_chars={}", clen(&text)));
+                return Ok((Map::from_iter([("text".to_string(), Value::String(text))]), usage));
+            }
+            let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else {
+                err = format!("模型没返回 JSON：{}", cut(&text, 300));
+                self.note_llm(kind, &model, &url, attempt, Some(status), "invalid_model_json", &err);
+                continue;
+            };
+            match serde_json::from_str::<Value>(&text[a..=b]) {
+                Ok(Value::Object(j)) => {
+                    self.note_llm(kind, &model, &url, attempt, Some(status), "ok", &format!("json_chars={}", clen(&text)));
+                    return Ok((j, usage));
+                }
+                Ok(_) => {
+                    err = "模型返回的不是对象".into();
+                    self.note_llm(kind, &model, &url, attempt, Some(status), "invalid_model_json", &err);
+                }
+                Err(e) => {
+                    err = format!("模型返回的 JSON 解析失败：{e}；响应：{}", cut(&text, 300));
+                    self.note_llm(kind, &model, &url, attempt, Some(status), "invalid_model_json", &err);
+                }
             }
         }
-        Err(format!("模型调用失败：{err}"))
+        Err(format!("模型调用失败：{err}；详细信息见数据目录/logs/llm.log"))
     }
-
     // ---------- 5. 写 Markdown ----------
 
     /// 管到这个分段的摘要文件：从它起的，或从同一小时更早的分段起、管得够长的（间隔调长后一份管几个分段）
@@ -1829,6 +1978,28 @@ impl Summarizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_gateway_response_shapes() {
+        assert_eq!(chat_url("https://example.test/v1"), "https://example.test/v1/chat/completions");
+        assert_eq!(chat_url("https://example.test/v1/"), "https://example.test/v1/chat/completions");
+        assert_eq!(chat_url("https://example.test/v1/chat/completions"), "https://example.test/v1/chat/completions");
+
+        let array = json!({"choices": [{"message": {"content": [{"type": "text", "text": "{\\\"ok\\\": "}, {"type": "text", "text": "true}"}]}}]});
+        assert_eq!(response_text(&array).as_deref(), Some("{\\\"ok\\\": true}"));
+
+        let output = json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "{\\\"ok\\\":true}"}]}]});
+        assert_eq!(response_text(&output).as_deref(), Some("{\\\"ok\\\":true}"));
+
+        let completion = json!({"choices": [{"text": "{\\\"ok\\\":true}"}]});
+        assert_eq!(response_text(&completion).as_deref(), Some("{\\\"ok\\\":true}"));
+    }
+
+    #[test]
+    fn provider_error_shapes() {
+        assert_eq!(provider_error(&json!({"error": "bad key"})).as_deref(), Some("bad key"));
+        assert_eq!(provider_error(&json!({"error": {"message": "bad model", "code": "404"}})).as_deref(), Some("bad model"));
+    }
 
     #[test]
     fn splitlines_like_python() {

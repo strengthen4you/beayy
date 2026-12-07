@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Release 需要写入当前 fork 的 Releases。
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 校验版本
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 校验 tag 与 Cargo 版本一致
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ -z "$version" ]]; then
+            echo "Cargo.toml 中没有找到 workspace version" >&2
+            exit 1
+          fi
+          if [[ "$version" != "$tag_version" ]]; then
+            echo "tag 是 v$tag_version，但 Cargo.toml 版本是 $version" >&2
+            echo "请先把 Cargo.toml 的 workspace.package.version 改成与 tag 一致" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 编译主程序
+        run: cargo build --release -p beayy
+
+      - name: 编译 Windows 安装器并打包
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = Join-Path $PWD "dist-windows"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+
+          $payload = (Resolve-Path "target/release/beayy.exe").Path
+          $env:BEAYY_SETUP_PAYLOAD = $payload
+          cargo build --release -p beayy-setup
+
+          Copy-Item $payload (Join-Path $dist "beayy.exe") -Force
+          Copy-Item "README.md", "LICENSE" $dist -Force
+          Compress-Archive -Path (Join-Path $dist "*") -DestinationPath "Beayy-$env:VERSION-windows-x64.zip" -Force
+
+          $setup = Get-ChildItem "target/release" -Filter "*setup*.exe" |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $setup) {
+            throw "找不到 Windows 安装器 exe"
+          }
+          Copy-Item $setup.FullName "Beayy-$env:VERSION-windows-x64-setup.exe" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            Beayy-${{ needs.prepare.outputs.version }}-windows-x64.zip
+            Beayy-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    needs: prepare
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 构建 DMG
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./build.sh --dmg
+          cp "target/Beayy-${VERSION}.dmg" "Beayy-${VERSION}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: Beayy-${{ needs.prepare.outputs.version }}.dmg
+          if-no-files-found: error
+
+  android:
+    name: Android
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - id: setup-android
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 Android SDK/NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: 安装 cargo-ndk
+        shell: bash
+        run: cargo install cargo-ndk --locked
+
+      - name: 构建 APK
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          ./build.sh release
+          cp app/build/outputs/apk/release/app-release.apk "../Beayy-${VERSION}-android.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: Beayy-${{ needs.prepare.outputs.version }}-android.apk
+          if-no-files-found: error
+
+  release:
+    name: 创建 GitHub Release
+    needs: [prepare, windows, macos, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-files
+          merge-multiple: true
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Beayy ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-files/*
